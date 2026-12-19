@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Dẫn đường OSM</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#10201c;--panel:#f3f1e8;--ink:#14231f;--mute:#5d6b66;--acc:#e8b931;--line:#cfcabb}
+*{box-sizing:border-box}html,body{height:100%;margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink)}
+body{display:flex;flex-direction:column;background:var(--bg)}
+#map{flex:1;min-height:0}
+#top{position:absolute;z-index:1000;top:max(8px,env(safe-area-inset-top));left:8px;right:8px}
+#q{width:100%;padding:12px 14px;font-size:16px;border:2px solid var(--ink);border-radius:8px;background:var(--panel)}
+#res{margin:4px 0 0;padding:0;list-style:none;background:var(--panel);border-radius:8px;max-height:40vh;overflow:auto}
+#res li{padding:11px 14px;border-bottom:1px solid var(--line);font-size:14px}
+#res li:last-child{border:0}
+#nav{background:var(--panel);padding:14px 16px calc(14px + env(safe-area-inset-bottom));display:none;gap:14px;align-items:center}
+#arrow{width:64px;height:64px;flex:none;border-radius:50%;background:var(--bg);display:grid;place-items:center}
+#arrow svg{width:36px;height:36px;transition:transform .3s;fill:var(--acc)}
+#ins{font-size:20px;font-weight:700;line-height:1.2}
+#sub{font-size:14px;color:var(--mute);margin-top:4px}
+button{font:inherit;border:0;border-radius:8px;padding:10px 14px;background:var(--ink);color:var(--panel);font-weight:600}
+#msg{position:absolute;z-index:1000;left:8px;right:8px;bottom:120px;background:var(--ink);color:#fff;padding:10px 14px;border-radius:8px;font-size:14px;display:none}
+button:focus-visible,#q:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+</style></head><body>
+<div id="top"><input id="q" type="search" placeholder="Tìm địa điểm (vd: Hồ Gươm)" autocomplete="off"><ul id="res"></ul></div>
+<div id="map"></div><div id="msg"></div>
+<div id="nav"><div id="arrow"><svg viewBox="0 0 24 24"><path d="M12 2 4 21l8-4 8 4z"/></svg></div>
+<div style="flex:1"><div id="ins"></div><div id="sub"></div></div><button id="stop">Dừng</button></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const map=L.map('map',{zoomControl:false}).setView([21.0285,105.8542],14);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+let me=null,meMarker,dest=null,destMarker,routeLine,route=null,stepIdx=0,watchId,swReg,wake,lastRoute=0,notified={};
+const R=6371000,rad=d=>d*Math.PI/180;
+const dist=(a,b)=>{const dl=rad(b[0]-a[0]),dn=rad(b[1]-a[1]);const x=Math.sin(dl/2)**2+Math.cos(rad(a[0]))*Math.cos(rad(b[0]))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(x))};
+const bearing=(a,b)=>{const y=Math.sin(rad(b[1]-a[1]))*Math.cos(rad(b[0])),x=Math.cos(rad(a[0]))*Math.sin(rad(b[0]))-Math.sin(rad(a[0]))*Math.cos(rad(b[0]))*Math.cos(rad(b[1]-a[1]));return (Math.atan2(y,x)*180/Math.PI+360)%360};
+const dirs=['Bắc','Đông Bắc','Đông','Đông Nam','Nam','Tây Nam','Tây','Tây Bắc'];
+const compass=b=>dirs[Math.round(b/45)%8];
+const fmt=m=>m>=1000?(m/1000).toFixed(1)+' km':Math.round(m)+' m';
+function say(t){const m=$('msg');m.textContent=t;m.style.display='block';clearTimeout(say.t);say.t=setTimeout(()=>m.style.display='none',4000)}
+function maneuver(s){const t=s.maneuver.type,m=s.maneuver.modifier||'';
+ if(t==='arrive')return 'Đến nơi';if(t==='depart')return 'Xuất phát';
+ if(t==='roundabout'||t==='rotary')return 'Vào vòng xuyến';
+ const map={left:'Rẽ trái',right:'Rẽ phải','slight left':'Chếch sang trái','slight right':'Chếch sang phải','sharp left':'Rẽ gấp sang trái','sharp right':'Rẽ gấp sang phải',straight:'Đi thẳng',uturn:'Quay đầu'};
+ return map[m]||'Đi tiếp'}
+async function notify(title,body,tag){try{if(Notification.permission!=='granted')return;
+ (swReg||await navigator.serviceWorker.ready).showNotification(title,{body,tag,renotify:true,vibrate:[200,100,200],silent:false})}catch(e){}}
+$('q').addEventListener('keydown',async e=>{if(e.key!=='Enter')return;const q=e.target.value.trim();if(!q)return;
+ try{const u='https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=vn&accept-language=vi&q='+encodeURIComponent(q);
+ const r=await (await fetch(u)).json();const ul=$('res');ul.innerHTML='';
+ if(!r.length){say('Không tìm thấy. Thử tên khác hoặc chạm trực tiếp lên bản đồ.');return}
+ r.forEach(p=>{const li=document.createElement('li');li.textContent=p.display_name;li.onclick=()=>{ul.innerHTML='';pick([+p.lat,+p.lon])};ul.append(li)})
+ }catch(err){say('Không tìm được địa điểm. Kiểm tra mạng.')}});
+map.on('click',e=>{$('res').innerHTML='';pick([e.latlng.lat,e.latlng.lng])});
+function pick(p){dest=p;if(destMarker)destMarker.setLatLng(p);else destMarker=L.marker(p).addTo(map);
+ if(!watchId)start();else getRoute(true)}
+async function start(){
+ if(!('geolocation' in navigator)){say('Trình duyệt không hỗ trợ định vị.');return}
+ if('Notification' in window&&Notification.permission==='default')await Notification.requestPermission();
+ try{swReg=await navigator.serviceWorker.register('sw.js')}catch(e){}
+ try{wake=await navigator.wakeLock.request('screen')}catch(e){}
+ $('nav').style.display='flex';
+ watchId=navigator.geolocation.watchPosition(onPos,err=>say('Không lấy được vị trí: '+err.message),{enableHighAccuracy:true,maximumAge:2000,timeout:20000})}
+function onPos(p){me=[p.coords.latitude,p.coords.longitude];
+ if(meMarker)meMarker.setLatLng(me);else{meMarker=L.circleMarker(me,{radius:8,color:'#fff',weight:3,fillColor:'#1a73e8',fillOpacity:1}).addTo(map);map.setView(me,16)}
+ if(!dest)return;
+ if(!route){getRoute();return}
+ const near=nearestOnRoute();if(near>80&&Date.now()-lastRoute>15000){say('Lệch đường, đang tính lại…');getRoute()}
+ update()}
+function nearestOnRoute(){let best=1e9;for(const c of route.geometry.coordinates){const d=dist(me,[c[1],c[0]]);if(d<best)best=d}return best}
+async function getRoute(){if(!me||!dest)return;lastRoute=Date.now();
+ try{const u=`https://router.project-osrm.org/route/v1/driving/${me[1]},${me[0]};${dest[1]},${dest[0]}?overview=full&geometries=geojson&steps=true`;
+ const r=await (await fetch(u)).json();if(r.code!=='Ok'){say('Không tìm được đường đi.');return}
+ route=r.routes[0];stepIdx=1;notified={};
+ if(routeLine)routeLine.remove();routeLine=L.geoJSON(route.geometry,{style:{color:'#e8b931',weight:6}}).addTo(map);
+ map.fitBounds(routeLine.getBounds(),{padding:[60,60]});
+ route.steps=route.legs[0].steps;update()}catch(e){say('Lỗi tính đường. Kiểm tra mạng.')}}
+function update(){if(!route||!me)return;const steps=route.steps;
+ while(stepIdx<steps.length-1&&dist(me,[steps[stepIdx].maneuver.location[1],steps[stepIdx].maneuver.location[0]])<25)stepIdx++;
+ const s=steps[stepIdx],loc=[s.maneuver.location[1],s.maneuver.location[0]],d=dist(me,loc);
+ const straight=dist(me,dest),b=bearing(me,dest);
+ const text=maneuver(s),road=s.name?' vào '+s.name:'';
+ $('ins').textContent=text+' sau '+fmt(d);
+ $('sub').textContent=(s.name?s.name+' · ':'')+'Còn '+fmt(straight)+' đường chim bay, hướng '+compass(b);
+ $('arrow svg').style.transform=`rotate(${b}deg)`;
+ const k=stepIdx;
+ if(d<250&&!notified[k+'a']){notified[k+'a']=1;notify(text+' sau '+fmt(d)+road,'Đích còn '+fmt(straight)+' · hướng '+compass(b),'nav')}
+ if(d<60&&!notified[k+'b']){notified[k+'b']=1;notify(text+' ngay bây giờ'+road,'Đích còn '+fmt(straight),'nav')}
+ if(stepIdx===steps.length-1&&d<30&&!notified.end){notified.end=1;notify('Đã đến nơi','','nav')}}
+$('stop').onclick=()=>{navigator.geolocation.clearWatch(watchId);watchId=null;dest=null;route=null;if(routeLine)routeLine.remove();if(destMarker){destMarker.remove();destMarker=null}
+ $('nav').style.display='none';try{wake&&wake.release()}catch(e){}}
+</script></body></html>
